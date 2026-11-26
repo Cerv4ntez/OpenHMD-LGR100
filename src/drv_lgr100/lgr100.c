@@ -169,19 +169,20 @@ static void close_device(ohmd_device* device)
 }
 
 /*
- * Send a text command. The interrupt OUT endpoint never completes transfers,
- * so use a control transfer (SET_REPORT feature), which works with both the
- * hidraw and the libusb hidapi backends.
+ * Send a text command as a short output report on the interrupt OUT
+ * endpoint (hid_write). Verified on hardware: after power-up the IMU stays
+ * silent until "VR App Start" arrives this way; the firmware answers with a
+ * debug line "do_VRAppStart: 1" and starts streaming at 200 Hz.
+ *
+ * Do not send commands as feature reports or control-transfer SET_REPORTs:
+ * the device accepts them but they appear to wedge its command handling
+ * until the next power cycle. Writes may time out when the headset is
+ * already running; that is harmless.
  */
 static void send_command(lgr100_priv* priv, const unsigned char* cmd, size_t len)
 {
-	unsigned char buf[LGR100_REPORT_SIZE] = {0};
-	if(len > sizeof(buf))
-		len = sizeof(buf);
-	memcpy(buf, cmd, len);
-
-	if(hid_send_feature_report(priv->handle, buf, sizeof(buf)) < 0)
-		LOGW("failed to send command '%.*s'", (int)(len - 2), (const char*)cmd + 2);
+	if(hid_write(priv->handle, cmd, len) < 0)
+		LOGW("failed to send command '%.*s' (headset may already be running)", (int)(len - 2), (const char*)cmd + 2);
 }
 
 static ohmd_device* open_device(ohmd_driver* driver, ohmd_device_desc* desc)
