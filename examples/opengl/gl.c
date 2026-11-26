@@ -32,17 +32,34 @@ void init_gl(gl_ctx* ctx, int w, int h)
 
 	SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
 
+	// If a display has exactly the HMD's resolution, assume it is the HMD and
+	// open fullscreen on it directly.
+	int hmd_display = -1;
+	for(int i = 0; i < SDL_GetNumVideoDisplays(); i++){
+		SDL_Rect bounds;
+		if(SDL_GetDisplayBounds(i, &bounds) == 0 && bounds.w == w && bounds.h == h){
+			hmd_display = i;
+			break;
+		}
+	}
+
+	Uint32 flags = SDL_WINDOW_OPENGL;
+	int pos = SDL_WINDOWPOS_UNDEFINED;
+	if(hmd_display >= 0){
+		printf("opening fullscreen on HMD display %d (%s)\n", hmd_display, SDL_GetDisplayName(hmd_display));
+		flags |= SDL_WINDOW_FULLSCREEN_DESKTOP;
+		pos = SDL_WINDOWPOS_UNDEFINED_DISPLAY(hmd_display);
+	}
+
 	ctx->window = SDL_CreateWindow("OpenHMD opengl example",
-			SDL_WINDOWPOS_UNDEFINED,
-			SDL_WINDOWPOS_UNDEFINED,
-			w, h, SDL_WINDOW_OPENGL );
+			pos, pos, w, h, flags);
 	if(ctx->window == NULL) {
 		printf("SDL_CreateWindow failed\n");
 		exit(-1);
 	}
 	ctx->w = w;
 	ctx->h = h;
-	ctx->is_fullscreen = 0;
+	ctx->is_fullscreen = hmd_display >= 0;
 
 	ctx->glcontext = SDL_GL_CreateContext(ctx->window);
 	if(ctx->glcontext == NULL){
