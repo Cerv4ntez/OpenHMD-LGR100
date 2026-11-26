@@ -176,13 +176,36 @@ static void close_device(ohmd_device* device)
  *
  * Do not send commands as feature reports or control-transfer SET_REPORTs:
  * the device accepts them but they appear to wedge its command handling
- * until the next power cycle. Writes may time out when the headset is
- * already running; that is harmless.
+ * until the next power cycle.
+ *
+ * Once the headset is running, the firmware stops draining the OUT endpoint
+ * and every write blocks for ~5 s before timing out, so callers should check
+ * is_streaming() first.
  */
-static void send_command(lgr100_priv* priv, const unsigned char* cmd, size_t len)
+static bool send_command(lgr100_priv* priv, const unsigned char* cmd, size_t len)
 {
-	if(hid_write(priv->handle, cmd, len) < 0)
-		LOGW("failed to send command '%.*s' (headset may already be running)", (int)(len - 2), (const char*)cmd + 2);
+	if(hid_write(priv->handle, cmd, len) < 0){
+		LOGW("failed to send command '%.*s'", (int)(len - 2), (const char*)cmd + 2);
+		return false;
+	}
+	return true;
+}
+
+/* Wait up to timeout_ms for a sensor report; the IMU sends one every 5 ms. */
+static bool is_streaming(lgr100_priv* priv, int timeout_ms)
+{
+	unsigned char buffer[LGR100_REPORT_SIZE];
+	uint64_t start = ohmd_monotonic_get(priv->base.ctx);
+	uint64_t limit = ohmd_monotonic_conv(timeout_ms, 1000, ohmd_monotonic_per_sec(priv->base.ctx));
+
+	while(ohmd_monotonic_get(priv->base.ctx) - start < limit){
+		int size = hid_read_timeout(priv->handle, buffer, sizeof(buffer), 10);
+		if(size < 0)
+			return false;
+		if(size > 0 && buffer[0] == LGR100_REPORT_SENSORS)
+			return true;
+	}
+	return false;
 }
 
 static ohmd_device* open_device(ohmd_driver* driver, ohmd_device_desc* desc)
@@ -207,10 +230,14 @@ static ohmd_device* open_device(ohmd_driver* driver, ohmd_device_desc* desc)
 		goto cleanup;
 	}
 
-	// Start the headset with the 'VR App Start' command and keep it awake.
-	// The IMU also streams without these after a USB reset, so failures are not fatal.
-	send_command(priv, start_device, sizeof(start_device));
-	send_command(priv, keep_alive, sizeof(keep_alive));
+	// After power-up the IMU is silent until 'VR App Start' arrives; 'Sleep
+	// Disable' keeps it running when the proximity sensor reads FAR. Skip
+	// both if the headset is already streaming (writes would block ~5 s each).
+	if(is_streaming(priv, 250)){
+		LOGI("lgr100: headset already streaming, not sending start commands");
+	} else if(send_command(priv, start_device, sizeof(start_device))){
+		send_command(priv, keep_alive, sizeof(keep_alive));
+	}
 
 	// Set default device properties
 	ohmd_set_default_device_properties(&priv->base.properties);
@@ -305,6 +332,7 @@ ohmd_driver* ohmd_create_lgr100_drv(ohmd_context* ctx)
 	if(!drv)
 		return NULL;
 
+	drv->ctx = ctx;
 	drv->get_device_list = get_device_list;
 	drv->open_device = open_device;
 	drv->destroy = destroy_driver;
