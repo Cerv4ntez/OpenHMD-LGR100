@@ -242,16 +242,18 @@ static ohmd_device* open_device(ohmd_driver* driver, ohmd_device_desc* desc)
 	// Set default device properties
 	ohmd_set_default_device_properties(&priv->base.properties);
 
-	// Set device properties (currently just aproximations)
-	// If you have one, please open it and measure!
-	priv->base.properties.hsize = 0.110000f;
-	priv->base.properties.vsize = 0.038000f;
+	// Two 1.88" 4:3 panels (960x720, ~38.2 x 28.7 mm each) mounted sideways,
+	// so the 1440x960 framebuffer spans 2 x 28.7 mm by 38.2 mm. Lens centres
+	// are assumed to be at the centre of each panel (not measured); in
+	// framebuffer terms that puts them hsize/2 apart and vsize/2 up.
+	priv->base.properties.hsize = 0.057300f;
+	priv->base.properties.vsize = 0.038200f;
 	priv->base.properties.hres = 1440;
 	priv->base.properties.vres = 960;
-	priv->base.properties.lens_sep = 0.063500f;
-	priv->base.properties.lens_vpos = 0.020000f;
+	priv->base.properties.lens_sep = 0.028650f;
+	priv->base.properties.lens_vpos = 0.019100f;
 	priv->base.properties.fov = DEG_TO_RAD(80.0f); //based on website information, probably not perfect
-	priv->base.properties.ratio = (1920.0f / 720.0f) / 2.0f; //calculate ratio based on flipped actual resolution
+	priv->base.properties.ratio = 960.0f / 720.0f; // per-eye view as seen through the lens (panel is mounted sideways)
 
 	// Some buttons and axes
 	priv->base.properties.control_count = 2;
@@ -260,18 +262,35 @@ static ohmd_device* open_device(ohmd_driver* driver, ohmd_device_desc* desc)
 	priv->base.properties.controls_types[0] = OHMD_DIGITAL;
 	priv->base.properties.controls_types[1] = OHMD_DIGITAL;
 
-	// calculate projection eye projection matrices from the device properties
-	ohmd_calc_default_proj_matrices(&priv->base.properties);
+	/*
+	 * Panel layout (verified with a test pattern): the 1440x960 signal is
+	 * split into two 720x960 halves, one per eye, and each 960x720 panel is
+	 * mounted sideways. The left eye sees its half rotated 90° counter-
+	 * clockwise, the right eye sees its half rotated 90° clockwise.
+	 *
+	 * Build an ordinary landscape projection for what the eye sees (aspect
+	 * 960:720) and then rotate the result in clip space, so the rendered half
+	 * is pre-rotated the opposite way. Rotating in clip space (rotation * proj)
+	 * rather than rotating the view (proj * rotation) keeps pixels square and
+	 * keeps any lens offset on the eye's horizontal axis.
+	 *
+	 * The lenses are assumed to be centred on their panels (no offset) until
+	 * measured.
+	 */
+	mat4x4f proj_base, rot, tmp;
+	omat4x4f_init_perspective(&proj_base, priv->base.properties.fov, priv->base.properties.ratio,
+		priv->base.properties.znear, priv->base.properties.zfar);
 
-	// Correct matrices for correct physical projection
-	mat4x4f flip;
-	omat4x4f_init_ident(&flip);
+	// Left: eye-up -> framebuffer +x, eye-right -> framebuffer -y.
+	omat4x4f_init_ident(&rot);
+	rot.m[0][0] = 0.0f; rot.m[0][1] = 1.0f; rot.m[1][0] = -1.0f; rot.m[1][1] = 0.0f;
+	omat4x4f_mult(&rot, &proj_base, &tmp);
+	priv->base.properties.proj_left = tmp;
 
-	flip.m[0][0] = 0.0f; flip.m[0][1] = -1.0f; flip.m[1][0] = 1.0f; flip.m[1][1] = 0.0f;
-
-	omat4x4f_mult(&priv->base.properties.proj_right, &flip, &priv->base.properties.proj_right);
-	flip.m[0][1] = 1.0f; flip.m[1][0] = -1.0f;
-	omat4x4f_mult(&priv->base.properties.proj_left, &flip, &priv->base.properties.proj_left);
+	// Right: eye-up -> framebuffer -x, eye-right -> framebuffer +y.
+	rot.m[0][1] = -1.0f; rot.m[1][0] = 1.0f;
+	omat4x4f_mult(&rot, &proj_base, &tmp);
+	priv->base.properties.proj_right = tmp;
 
 	// set up device callbacks
 	priv->base.update = update_device;
