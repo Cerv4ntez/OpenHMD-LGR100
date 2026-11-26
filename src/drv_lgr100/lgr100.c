@@ -19,63 +19,83 @@ typedef struct {
 
 	int controller_values[2];
 	lgr100_sensor_sample sample;
+	bool have_sample;
 	fusion sensor_fusion;
 	vec3f raw_accel, raw_gyro;
 } lgr100_priv;
 
-#define TICK_LEN (1.0f / 200000.0f) // 200 Hz ticks
+#define NOMINAL_DT (1.0f / 200.0f) // the IMU reports at 200 Hz
+#define MAX_DT     0.1f            // larger gaps are treated as a single nominal step
 
 static lgr100_priv* lgr100_priv_get(ohmd_device* device)
 {
 	return (lgr100_priv*)device;
 }
 
-void accel_from_lgr100_vec(const float* smp, vec3f* out_vec)
+/*
+ * Map the sensor frame to the OpenHMD frame (+X right, +Y up, -Z forward).
+ *
+ * Measured on hardware: the IMU frame already matches OpenHMD. Worn upright,
+ * accel reads +9.86 on Y; yawing left integrates positive about Y, pitching
+ * up positive about X, rolling right negative about Z. Gyro is in rad/s.
+ * Any change here must stay a proper rotation (even number of sign flips),
+ * otherwise gyro and accel disagree.
+ */
+static void vec3f_from_lgr100(const float* smp, vec3f* out_vec)
 {
-	out_vec->x = (float)smp[0];
-	out_vec->y = (float)smp[1];
-	out_vec->z = -(float)smp[2];
-	//printf("accel = %f, %f, %f\n", out_vec->x, out_vec->y, out_vec->z);
+	out_vec->x = smp[0];
+	out_vec->y = smp[1];
+	out_vec->z = smp[2];
 }
 
-void gyro_from_lgr100_vec(const float* smp, vec3f* out_vec)
+static void handle_tracker_sensor_msg(lgr100_priv* priv, const unsigned char* buffer, int size)
 {
-	out_vec->x = (float)smp[0] * 4.0f;
-	out_vec->y = (float)smp[1] * 4.0f;
-	out_vec->z = -((float)smp[2] * 4.0f);
-	//printf("gyro = %f, %f, %f\n", out_vec->x, out_vec->y, out_vec->z);
-}
+	uint32_t last_tick = priv->sample.tick;
 
-static void handle_tracker_sensor_msg(lgr100_priv* priv, unsigned char* buffer, int size)
-{
-	uint32_t last_sample_tick = priv->sample.tick;
-	uint32_t tick_delta = 200;
-	if(last_sample_tick > 0) //startup correction
-		tick_delta = priv->sample.tick - last_sample_tick;
+	if(!decode_lgr100_imu_msg(&priv->sample, buffer, size))
+		return;
 
-	float dt = tick_delta * TICK_LEN;
+	float dt = NOMINAL_DT;
+	if(priv->have_sample){
+		uint32_t tick_delta = priv->sample.tick - last_tick; // unsigned: wraparound safe
+		dt = tick_delta / LGR100_TICKS_PER_SEC;
+		if(dt <= 0.0f || dt > MAX_DT)
+			dt = NOMINAL_DT;
+	}
+	priv->have_sample = true;
 
-	decode_lgr100_imu_msg(&priv->sample, buffer, size);
-	accel_from_lgr100_vec(priv->sample.accel, &priv->raw_accel);
-	gyro_from_lgr100_vec(priv->sample.gyro, &priv->raw_gyro);
-	
+	vec3f_from_lgr100(priv->sample.accel, &priv->raw_accel);
+	vec3f_from_lgr100(priv->sample.gyro, &priv->raw_gyro);
+
 	vec3f mag = {{0.0f, 0.0f, 0.0f}};
-	
-	//printf("x %f, y %f, z %f\n", (float)priv->sample.accel[0], (float)priv->sample.accel[1], (float)priv->sample.accel[2]);
-	//printf("x %f, y %f, z %f\n", (float)priv->sample.gyro[0], (float)priv->sample.gyro[1], (float)priv->sample.gyro[2]);
-	//printf("x %f, y %f, z %f\n", priv->raw_accel.x, priv->raw_accel.y, priv->raw_accel.z);
 
 	ofusion_update(&priv->sensor_fusion, dt, &priv->raw_gyro, &priv->raw_accel, &mag);
+}
+
+static void handle_button_msg(lgr100_priv* priv, const unsigned char* buffer, int size)
+{
+	if(size < 2)
+		return;
+
+	switch(buffer[1]){
+	case LGR100_BUTTON_OK_ON:    priv->controller_values[0] = 1; break;
+	case LGR100_BUTTON_OK_OFF:   priv->controller_values[0] = 0; break;
+	case LGR100_BUTTON_BACK_ON:  priv->controller_values[1] = 1; break;
+	case LGR100_BUTTON_BACK_OFF: priv->controller_values[1] = 0; break;
+	default:
+		LOGD("unknown button state: %u", buffer[1]);
+		break;
+	}
 }
 
 static void update_device(ohmd_device* device)
 {
 	lgr100_priv* priv = lgr100_priv_get(device);
-	unsigned char buffer[FEATURE_BUFFER_SIZE];
+	unsigned char buffer[LGR100_REPORT_SIZE];
 
-	// Read all the messages from the device.
+	// Drain every queued report; the handle is non-blocking.
 	while(true){
-		int size = hid_read(priv->handle, buffer, FEATURE_BUFFER_SIZE);
+		int size = hid_read(priv->handle, buffer, sizeof(buffer));
 		if(size < 0){
 			LOGE("error reading from device");
 			return;
@@ -83,52 +103,22 @@ static void update_device(ohmd_device* device)
 			return; // No more messages, return.
 		}
 
-		//NULL package
-		if(buffer[0] == LGR100_IRQ_NULL) {
-			return;
-		}
-		else if(buffer[0] == LGR100_IRQ_BUTTONS){
-			//button 'OK' is buffer[1] state 01 and 04
-			//button '<-' is buffer[1] state 02 and 03
-			if (buffer[1] == LGR100_BUTTON_OK_ON)
-				priv->controller_values[0] = 1;
-			else if (buffer[1] == LGR100_BUTTON_BACK_ON)
-				priv->controller_values[1] = 1;
-			else if (buffer[1] == LGR100_BUTTON_BACK_OFF)
-				priv->controller_values[1] = 0;
-			else if (buffer[1] == LGR100_BUTTON_OK_OFF)
-				priv->controller_values[0] = 0;
-		}
-		//Print all the verbose debug information
-		else if(buffer[0] == LGR100_IRQ_DEBUG1 ||
-				buffer[0] == LGR100_IRQ_DEBUG2 ||
-				buffer[0] == LGR100_IRQ_DEBUG_SEQ1 ||
-				buffer[0] == LGR100_IRQ_DEBUG_SEQ2)
-		{
-			//*buffer += 1;
-			//printf("%s\n", buffer);
-		}
-		else if(buffer[0] == LGR100_IRQ_SENSORS) {
+		switch(buffer[0]){
+		case LGR100_REPORT_SENSORS:
 			handle_tracker_sensor_msg(priv, buffer, size);
-			return;
-		}
-		else if (buffer[0] == LGR100_IRQ_UNKNOWN1) {
-			// prints different data based on if there is anything in front of the proximity sensor
-			// Example prox on
-			// 01:07:00:40:BD:97:B1:D1:3B:BD:72:2E:BC:CD:EC:53:BF:33:47:19:41:66:22:17:C0:82:AC:C9:00:02:00:00
-			// Example prox off
-			// 01:07:05:14:3D:97:B1:D1:3B:3A:85:0B:BC:9A:59:4B:BF:9A:28:1A:41:9A:E1:1B:C0:99:41:B4:E2:02:00:00
-		}
-		else if (buffer[0] == LGR100_IRQ_UNKNOWN2) {
-			// prints
-			// FF:48:42:00:20:A8:DE:00:20:A8:DE:00:20:89:2F:03:08:60:6C:00:20:05:00:CC:CC:06:00:CC:CC:1B:FF:02
-		}
-		else if (buffer[0] == LGR100_IRQ_UNKNOWN3) {
-			// prints
-			// 65:20:28:30:29:0A:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00
-		}else{
-			LOGE("unknown message type: %u", buffer[0]);
-			//printf("%s", buffer);
+			break;
+		case LGR100_REPORT_BUTTONS:
+			handle_button_msg(priv, buffer, size);
+			break;
+		case LGR100_REPORT_NULL:
+		case LGR100_REPORT_PROXIMITY:
+		case LGR100_REPORT_DEBUG:
+			break;
+		default:
+			// With the libusb hidapi backend, 64 byte reports arrive as two
+			// 32 byte reads; the second half lands here and is ignored.
+			LOGD("ignoring report with id %u (size %d)", buffer[0], size);
+			break;
 		}
 	}
 }
@@ -151,7 +141,7 @@ static int getf(ohmd_device* device, ohmd_float_value type, float* out)
 		// TODO this should be set to the equivalent of no distortion
 		memset(out, 0, sizeof(float) * 6);
 		break;
-	
+
 	case OHMD_CONTROLS_STATE:
 		for (int i = 0; i < 2; i++){
 			out[i] = priv->controller_values[i];
@@ -169,8 +159,29 @@ static int getf(ohmd_device* device, ohmd_float_value type, float* out)
 
 static void close_device(ohmd_device* device)
 {
+	lgr100_priv* priv = lgr100_priv_get(device);
 	LOGD("closing lgr100 device");
+	// Must be closed: with the libusb backend this also hands the interface
+	// back to the kernel's usbhid driver.
+	if(priv->handle)
+		hid_close(priv->handle);
 	free(device);
+}
+
+/*
+ * Send a text command. The interrupt OUT endpoint never completes transfers,
+ * so use a control transfer (SET_REPORT feature), which works with both the
+ * hidraw and the libusb hidapi backends.
+ */
+static void send_command(lgr100_priv* priv, const unsigned char* cmd, size_t len)
+{
+	unsigned char buf[LGR100_REPORT_SIZE] = {0};
+	if(len > sizeof(buf))
+		len = sizeof(buf);
+	memcpy(buf, cmd, len);
+
+	if(hid_send_feature_report(priv->handle, buf, sizeof(buf)) < 0)
+		LOGW("failed to send command '%.*s'", (int)(len - 2), (const char*)cmd + 2);
 }
 
 static ohmd_device* open_device(ohmd_driver* driver, ohmd_device_desc* desc)
@@ -178,23 +189,28 @@ static ohmd_device* open_device(ohmd_driver* driver, ohmd_device_desc* desc)
 	lgr100_priv* priv = ohmd_alloc(driver->ctx, sizeof(lgr100_priv));
 	if(!priv)
 		return NULL;
-	
+
 	priv->id = desc->id;
 	priv->base.ctx = driver->ctx;
 
 	// Open the HID device
 	priv->handle = hid_open_path(desc->path);
-
 	if(!priv->handle) {
+		LOGE("could not open %s", desc->path);
+		ohmd_set_error(driver->ctx, "Could not open LG R100. Check that the xr-hardware udev rules are installed.");
 		goto cleanup;
 	}
 
-	//Start the headset with the 'vr start app' command
-	hid_write(priv->handle, start_device, sizeof(start_device));
-	hid_write(priv->handle, keep_alive, sizeof(keep_alive));
-	//hid_write(priv->handle, start_accel, sizeof(start_accel));
-	//hid_write(priv->handle, start_gyro, sizeof(start_gyro));
-		
+	if(hid_set_nonblocking(priv->handle, 1) == -1){
+		ohmd_set_error(driver->ctx, "failed to set non-blocking on device");
+		goto cleanup;
+	}
+
+	// Start the headset with the 'VR App Start' command and keep it awake.
+	// The IMU also streams without these after a USB reset, so failures are not fatal.
+	send_command(priv, start_device, sizeof(start_device));
+	send_command(priv, keep_alive, sizeof(keep_alive));
+
 	// Set default device properties
 	ohmd_set_default_device_properties(&priv->base.properties);
 
@@ -208,7 +224,7 @@ static ohmd_device* open_device(ohmd_driver* driver, ohmd_device_desc* desc)
 	priv->base.properties.lens_vpos = 0.020000f;
 	priv->base.properties.fov = DEG_TO_RAD(80.0f); //based on website information, probably not perfect
 	priv->base.properties.ratio = (1920.0f / 720.0f) / 2.0f; //calculate ratio based on flipped actual resolution
-	
+
 	// Some buttons and axes
 	priv->base.properties.control_count = 2;
 	priv->base.properties.controls_hints[0] = OHMD_BUTTON_A;
@@ -240,36 +256,40 @@ static ohmd_device* open_device(ohmd_driver* driver, ohmd_device_desc* desc)
 	return (ohmd_device*)priv;
 
 cleanup:
-	if(priv)
-		free(priv);
+	if(priv->handle)
+		hid_close(priv->handle);
+	free(priv);
 
 	return NULL;
 }
 
 static void get_device_list(ohmd_driver* driver, ohmd_device_list* list)
 {
+	struct hid_device_info* devs = hid_enumerate(0x1004, 0x6374);
 	int id = 0;
-	struct hid_device_info* cur_dev = hid_enumerate(0x1004, 0x6374);
-	if(cur_dev == NULL)
-		return;
-	ohmd_device_desc* desc;
 
-	// HMD
-	desc = &list->devices[list->num_devices++];
+	for(struct hid_device_info* cur_dev = devs; cur_dev != NULL; cur_dev = cur_dev->next){
+		if(list->num_devices >= OHMD_MAX_DEVICES)
+			break;
 
-	strcpy(desc->driver, "OpenHMD LG R100 (360VR) Driver");
-	strcpy(desc->vendor, "LG");
-	strcpy(desc->product, "LGR100");
+		ohmd_device_desc* desc = &list->devices[list->num_devices++];
 
-	strcpy(desc->path, cur_dev->path);
+		strcpy(desc->driver, "OpenHMD LG R100 (360VR) Driver");
+		strcpy(desc->vendor, "LG");
+		strcpy(desc->product, "LGR100");
 
-	desc->driver_ptr = driver;
+		strncpy(desc->path, cur_dev->path, OHMD_STR_SIZE - 1);
+		desc->path[OHMD_STR_SIZE - 1] = '\0';
 
-	desc->device_flags = OHMD_DEVICE_FLAGS_ROTATIONAL_TRACKING;
-	desc->device_class = OHMD_DEVICE_CLASS_HMD;
+		desc->driver_ptr = driver;
 
-	desc->id = id++;
-	hid_free_enumeration(cur_dev);
+		desc->device_flags = OHMD_DEVICE_FLAGS_ROTATIONAL_TRACKING;
+		desc->device_class = OHMD_DEVICE_CLASS_HMD;
+
+		desc->id = id++;
+	}
+
+	hid_free_enumeration(devs);
 }
 
 static void destroy_driver(ohmd_driver* drv)
