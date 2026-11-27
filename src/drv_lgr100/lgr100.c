@@ -252,8 +252,25 @@ static ohmd_device* open_device(ohmd_driver* driver, ohmd_device_desc* desc)
 	priv->base.properties.vres = 960;
 	priv->base.properties.lens_sep = 0.028650f;
 	priv->base.properties.lens_vpos = 0.019100f;
-	priv->base.properties.fov = DEG_TO_RAD(80.0f); //based on website information, probably not perfect
 	priv->base.properties.ratio = 960.0f / 720.0f; // per-eye view as seen through the lens (panel is mounted sideways)
+
+	/*
+	 * Lens data from LG's own viewer profile (assets/current_device_params
+	 * in the LG 360 VR Manager app, Google Cardboard format): screen to
+	 * lens 34 mm, lenses 63 mm apart, distortion
+	 *   tan(eye angle) = s * (1 + 0.34 s^2 + 0.55 s^4),  s = screen offset / 34 mm
+	 * With the lens centred on each 38.2 x 28.65 mm panel (as seen by the
+	 * eye) that gives a per-eye half-FOV of 33.1 deg horizontally and
+	 * 24.4 deg vertically (~85 deg diagonally across both).
+	 *
+	 * OpenHMD's PanoTools model can't express the s^4 term exactly, so
+	 * a,b,c,d below are a least-squares fit (max error 0.2%) for
+	 * WarpScale = hsize/2 - lens_sep/2 = 14.325 mm, with the texture
+	 * scaled so its eye-horizontal edge is exactly the screen edge. That
+	 * fixes the vertical render FOV at 2*atan(0.75 * 0.6526) = 52.17 deg.
+	 */
+	priv->base.properties.fov = DEG_TO_RAD(52.173f);
+	ohmd_set_universal_distortion_k(&(priv->base.properties), 0.049713f, -0.001283f, 0.019654f, 0.858913f);
 
 	// Some buttons and axes
 	priv->base.properties.control_count = 2;
